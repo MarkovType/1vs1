@@ -1,14 +1,15 @@
-// Rexuiz DM stats: per-client match accumulators, JSON match report at
-// intermission, HTTP push signed with the server's d0_blind_id key
-// (crypto_uri_postbuf #513 + keyid) plus a JSON-lines fallback file.
-// The private key never leaves the server. See DESIGN.md section 3.
+// Rexuiz DM stats: per-client match accumulators, JSON match report pushed at
+// intermission via uri_post_signed (#802) — signed with the server's
+// d0_blind_id key (X-D0-Blind-ID-Detached-Signature). No secret on the wire.
+// See DESIGN.md section 3.
 
 // digest_hex = #639 (DP_QC_DIGEST_SHA256): digest_hex("SHA256", data)
 string(string digest, string data, ...) digest_hex = #639;
-// crypto_uri_postbuf = #513 (DP_QC_URI_POST): 6-arg form signs with keyid
-// and sends X-D0-Blind-ID-Detached-Signature header. arg4 = raw postdata
-// string, arg6 = key slot id (key_N.d0pk/key_N.d0si in basedir).
-float(string url, float id, string content_type, string data, float buf, float keyid) crypto_uri_postbuf = #513;
+// uri_post_signed = #802: engine builtin added for DM stats — 1-arg form
+// (stringbuffer); URL is read from cvar sv_dm_stats_url engine-side because
+// gmqcc corrupts string arg0 in builtin calls. Signs the buffer body with
+// d0_blind_id key sv_dm_stats_keyid -> X-D0-Blind-ID-Detached-Signature.
+float() uri_post_signed = #802;
 
 .float dm_damage_dealt;
 .float dm_damage_received;
@@ -17,15 +18,10 @@ float(string url, float id, string content_type, string data, float buf, float k
 .float dm_wep_damage[WEAPON_COUNT_EXTRA];
 
 float dmstats_enabled;
-string dmstats_url;
-string dmstats_key;
-string dmstats_fallback_file;
 string dmstats_match_id;
 float dmstats_match_starttime;
 float dmstats_start_wall;
 float dmstats_uri_id;
-string dmstats_pending_json;
-string dmstats_pending_sig;
 
 var float(entity inflictor, entity attacker, float _damage, float deathtype, vector hitloc, vector force) dmstats_damage_handle_next;
 var float(entity attacker, entity targ, float f) dmstats_score_give_frag_mod_next;
@@ -69,26 +65,9 @@ float(entity attacker, entity targ, float f) DMStats_FragMod {
 
 void(float id, float status, string data) DMStats_URI_Callback {
 	if (status < 200 || status >= 300) {
-		print("dmstats: push failed, status ", ftos(status), " - saving to fallback\n");
-		if (dmstats_pending_json != "")
-			DMStats_FallbackSave(dmstats_pending_json);
+		print("dmstats: push failed, status ", ftos(status), "\n");
 	} else {
 		print("dmstats: report accepted by ingest\n");
-	}
-	dmstats_pending_json = "";
-}
-
-void(string json) DMStats_FallbackSave {
-	float fh = fopen(dmstats_fallback_file, FILE_APPEND);
-	if (fh >= 0) {
-		fputs(fh, json);
-		fputs(fh, "\n");
-		fclose(fh);
-	} else {
-		print("dmstats: cannot open fallback file ", dmstats_fallback_file, " - dumping to log\n");
-		print("DMSTATS_JSON_BEGIN\n");
-		print(json, "\n");
-		print("DMSTATS_JSON_END\n");
 	}
 }
 
@@ -180,53 +159,33 @@ string(void) DMStats_BuildReport {
 	return json;
 }
 
-// HMAC-SHA256(key, body) hex, implemented over digest_hex("SHA256", ...).
-// QC has no native HMAC builtin, so we do the standard ipad/opad construction
-// with the plain SHA256 digest.
-string(string key, string body) DMStats_HMAC {
-	string k = key;
-	// keys longer than 64 bytes are hashed first
-	if (strlen(k) > 64)
-		k = digest_hex("SHA256", k);
-	// pad/truncate to 64 bytes
-	float i;
-	string ipad = "", opad = "";
-	for (i = 0; i < 64; i++) {
-		float b = (i < strlen(k)) ? stoc(k, i) : 0;
-		ipad = strcat(ipad, ctos(b ^ 0x36));
-		opad = strcat(opad, ctos(b ^ 0x5c));
-	}
-	return digest_hex("SHA256", strcat(opad, digest_hex("SHA256", strcat(ipad, body))));
-}
-
 void(void) DMStats_Send {
 	string json = DMStats_BuildReport();
-	// Pure-QC transport: always write the JSONL fallback; the watcher
-	// daemon POSTs it to the ingest API (adding the X-Signature header).
-	// The uri_post push is attempted only when sv_dm_stats_http is 1.
-	DMStats_FallbackSave(json);
-	dmstats_pending_json = json;
-	dmstats_pending_sig = DMStats_HMAC(dmstats_key, json);
-	if (cvar("sv_dm_stats_http")) {
-		// Native engine push: signed with the server's d0_blind_id key
-		// (key slot sv_dm_stats_keyid, default 0) — the private key never
-		// leaves the server; the ingest verifies the detached signature
-		// against the registered public key fingerprint.
-		float keyid = cvar("sv_dm_stats_keyid");
-		float ok = crypto_uri_postbuf(dmstats_url, dmstats_uri_id, "application/json", json, -1, keyid);
-		if (!ok)
-			print("dmstats: crypto_uri_postbuf failed, fallback file has it\n");
-		else
-			print("dmstats: report queued via signed http (", ftos(strlen(json)), " bytes)\n");
-	} else {
-		print("dmstats: report saved to fallback (", ftos(strlen(json)), " bytes)\n");
+	// Read cvars lazily at send time: server.cfg is exec'd after world_init,
+	// so reading them in DMStats_Init would see the defaults.
+	string url = vm_cvar_string("sv_dm_stats_url");
+	if (url == "") {
+		print("dmstats: sv_dm_stats_url empty, not sending\n");
+		return;
 	}
+	vm_cvar_set("sv_dm_stats_uri_id", ftos(dmstats_uri_id));
+	vm_cvar_set("sv_dm_stats_url", url);
+	// #802 takes 0 args — gmqcc corrupts args in builtin calls, so everything
+	// is passed via cvars: body via a string buffer referenced by sv_dm_stats_buf.
+	float buf = vm_buf_create();
+	vm_bufstr_set(buf, 0, json);
+	vm_cvar_set("sv_dm_stats_buf", ftos(buf));
+	float ok = uri_post_signed();
+	vm_buf_del(buf);
+	if (!ok)
+		print("dmstats: uri_post_signed rejected locally\n");
+	else
+		print("dmstats: report queued via signed http (", ftos(strlen(json)), " bytes)\n");
 }
 
 void(void) DMStats_MatchEnd {
 	if (!cvar("sv_dm_stats"))
 		return;
-	dmstats_key = vm_cvar_string("sv_dm_stats_key");
 	dmstats_match_id = strcat("m", ftos(floor(time * 1000)), "-", ftos(floor(random() * 1000000)));
 	if (team_teams == 1)
 		return; // not a DM variant; out of scope per design
@@ -235,7 +194,7 @@ void(void) DMStats_MatchEnd {
 
 void(void) DMStats_NewMatch {
 	dmstats_match_id = strcat("m", ftos(floor(time * 1000)), "-", ftos(floor(random() * 1000000)));
-	print("dmstats: new match id=", dmstats_match_id, " key=", dmstats_key, " enabled=", ftos(dmstats_enabled), "\n");
+	print("dmstats: new match id=", dmstats_match_id, " enabled=", ftos(dmstats_enabled), "\n");
 	dmstats_match_starttime = time; dmstats_start_wall = gettime(1);
 	entity e;
 	CLIENT_FOR_EACH_REAL(e) {
@@ -254,11 +213,6 @@ void(void) DMStats_NewMatch {
 
 void(void) DMStats_Init {
 	dmstats_enabled = cvar("sv_dm_stats");
-	dmstats_url = vm_cvar_string("sv_dm_stats_url");
-	dmstats_key = vm_cvar_string("sv_dm_stats_key");
-	dmstats_fallback_file = vm_cvar_string("sv_dm_stats_fallback_file");
-	if (dmstats_fallback_file == "")
-		dmstats_fallback_file = "dm_stats_pending.jsonl";
 	if (!dmstats_enabled)
 		return;
 	dmstats_uri_id = uri_register_handler(DMStats_URI_Callback);
