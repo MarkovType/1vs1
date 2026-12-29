@@ -138,6 +138,7 @@
 #include "rm/buffs.qh"
 #include "rm/bigprint.qh"
 #include "stat.qh"
+#include "dmstats.qh"
 #include "map_info.qh"
 #include "weapon/two_weapons.qh"
 #include "weapon/flash.qh"

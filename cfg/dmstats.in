@@ -1,0 +1,6 @@
+set sv_dm_stats 0
+set sv_dm_stats_url ""
+set sv_dm_stats_key ""
+set sv_dm_stats_send_ip 0
+set sv_dm_stats_http 0
+set sv_dm_stats_fallback_file "dm_stats_pending.jsonl"

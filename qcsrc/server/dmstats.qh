@@ -1,0 +1,4 @@
+void(void) DMStats_Init;
+void(void) DMStats_MatchEnd;
+void(void) DMStats_NewMatch;
+void(string json) DMStats_FallbackSave;

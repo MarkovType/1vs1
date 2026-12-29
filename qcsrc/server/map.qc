@@ -457,6 +457,7 @@ void() map_finish {
 	string s;
 	entity e;
 	stat_shutdown();
+	DMStats_MatchEnd();
 	map_finished = TRUE;
 	string map_finished_message;
 	rank_distribute(world);

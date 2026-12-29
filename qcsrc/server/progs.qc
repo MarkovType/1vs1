@@ -250,5 +250,6 @@
 #include "handover.qc"
 #include "func_boss.qc"
 #include "stat.qc"
+#include "dmstats.qc"
 #include "race_records.qc"
 #include "race_ghost.qc"

@@ -1,0 +1,236 @@
+// Rexuiz DM stats: per-client match accumulators, JSON match report at
+// intermission, HTTP push via uri_post with a JSON-lines fallback file.
+// See DESIGN.md section 3 for the report schema.
+
+.float dm_damage_dealt;
+.float dm_damage_received;
+.float dm_wep_kills[WEAPON_COUNT_EXTRA];
+.float dm_wep_deaths[WEAPON_COUNT_EXTRA];
+.float dm_wep_damage[WEAPON_COUNT_EXTRA];
+
+float dmstats_enabled;
+string dmstats_url;
+string dmstats_key;
+string dmstats_fallback_file;
+string dmstats_match_id;
+float dmstats_match_starttime;
+float dmstats_start_wall;
+float dmstats_uri_id;
+string dmstats_pending_json;
+
+var float(entity inflictor, entity attacker, float _damage, float deathtype, vector hitloc, vector force) dmstats_damage_handle_next;
+var float(entity attacker, entity targ, float f) dmstats_score_give_frag_mod_next;
+
+float(entity plr, float w) DMStats_WepKills { return plr.(dm_wep_kills[w]); }
+float(entity plr, float w) DMStats_WepDeaths { return plr.(dm_wep_deaths[w]); }
+float(entity plr, float w) DMStats_WepDamage { return plr.(dm_wep_damage[w]); }
+
+float dmstats_last_deathtype;
+
+var float(entity attacker, entity inflictor, float deathtype) dmstats_death_handle_next;
+float(entity attacker, entity inflictor, float deathtype) DMStats_DeathHandle {
+	dmstats_last_deathtype = deathtype;
+	return dmstats_death_handle_next(attacker, inflictor, deathtype);
+}
+
+float(entity inflictor, entity attacker, float _damage, float deathtype, vector hitloc, vector force) DMStats_DamageHandle {
+	if (attacker.classname == "player" && attacker != self && _damage > 0) {
+		attacker.dm_damage_dealt += _damage;
+		float w = DEATH_WEAPONOF(deathtype);
+		if (w > 0)
+			attacker.(dm_wep_damage[w]) += _damage;
+	}
+	if (self.classname == "player")
+		self.dm_damage_received += _damage;
+	return dmstats_damage_handle_next(inflictor, attacker, _damage, deathtype, hitloc, force);
+}
+
+float(entity attacker, entity targ, float f) DMStats_FragMod {
+	if (!map_finished) {
+		float w = DEATH_WEAPONOF(dmstats_last_deathtype);
+		if (w > 0) {
+			if (attacker.classname == "player" && f >= 0)
+				attacker.(dm_wep_kills[w]) += 1;
+			if (targ.classname == "player")
+				targ.(dm_wep_deaths[w]) += 1;
+		}
+	}
+	return dmstats_score_give_frag_mod_next(attacker, targ, f);
+}
+
+void(float id, float status, string data) DMStats_URI_Callback {
+	if (status < 200 || status >= 300) {
+		print("dmstats: push failed, status ", ftos(status), " - saving to fallback\n");
+		if (dmstats_pending_json != "")
+			DMStats_FallbackSave(dmstats_pending_json);
+	} else {
+		print("dmstats: report accepted by ingest\n");
+	}
+	dmstats_pending_json = "";
+}
+
+void(string json) DMStats_FallbackSave {
+	float fh = fopen(dmstats_fallback_file, FILE_APPEND);
+	if (fh >= 0) {
+		fputs(fh, json);
+		fputs(fh, "\n");
+		fclose(fh);
+	} else {
+		print("dmstats: cannot open fallback file ", dmstats_fallback_file, " - dumping to log\n");
+		print("DMSTATS_JSON_BEGIN\n");
+		print(json, "\n");
+		print("DMSTATS_JSON_END\n");
+	}
+}
+
+string(float n) DMStats_F {
+	if (n == floor(n))
+		return ftos(n);
+	return ftos(n);
+}
+
+string(entity plr, float w) DMStats_WeaponReport {
+	entity wi = weapon_info(w);
+	string name = "unknown";
+	if (wi)
+		name = wi.netname;
+	float shots = plr.(bullets_fired[w]);
+	float hits = plr.(bullets_hit[w]);
+	if (shots <= 0 && hits <= 0 && DMStats_WepKills(plr, w) <= 0 && DMStats_WepDeaths(plr, w) <= 0 && DMStats_WepDamage(plr, w) <= 0)
+		return "";
+	string r = strcat("\"", name, "\": {\"shots\": ", DMStats_F(shots));
+	r = strcat(r, ", \"hits\": ", DMStats_F(hits));
+	r = strcat(r, ", \"kills\": ", DMStats_F(DMStats_WepKills(plr, w)));
+	r = strcat(r, ", \"deaths\": ", DMStats_F(DMStats_WepDeaths(plr, w)));
+	r = strcat(r, ", \"damage\": ", DMStats_F(DMStats_WepDamage(plr, w)), "}");
+	return r;
+}
+string(entity plr) DMStats_PlayerReport {
+	string json = "{\"nickname\": \"";
+	json = strcat(json, plr.netname, "\"");
+	json = strcat(json, ", \"client_id\": ", ftos(etof(plr)));
+	json = strcat(json, ", \"ip\": \"", plr.netaddress, "\"");
+	json = strcat(json, ", \"team\": ", ftos(plr.team));
+	float score = 0, kills = 0, deaths = 0, suicides = 0;
+	if (plr.scorekeeper) {
+		score = plr.scorekeeper.scores[SP_SCORE];
+		kills = plr.scorekeeper.scores[SP_KILLS];
+		deaths = plr.scorekeeper.scores[SP_DEATHS];
+		suicides = plr.scorekeeper.scores[SP_SUICIDES];
+	}
+	json = strcat(json, ", \"score\": ", DMStats_F(score));
+	json = strcat(json, ", \"frags\": ", DMStats_F(kills));
+	json = strcat(json, ", \"deaths\": ", DMStats_F(deaths));
+	json = strcat(json, ", \"suicides\": ", DMStats_F(suicides));
+	json = strcat(json, ", \"teamkills\": 0");
+	json = strcat(json, ", \"damage_dealt\": ", DMStats_F(plr.dm_damage_dealt));
+	json = strcat(json, ", \"damage_received\": ", DMStats_F(plr.dm_damage_received));
+	json = strcat(json, ", \"playtime\": ", DMStats_F(plr.play_time));
+	json = strcat(json, ", \"winner\": ", (plr == score_winning_condition_helper_winner) ? "true" : "false");
+	json = strcat(json, ", \"bot\": ", (clienttype(plr) == VM_CLIENTTYPE_BOT) ? "true" : "false");
+	json = strcat(json, ", \"weapons\": {");
+	float w;
+	float first = 1;
+	for (w = WEAPON_FIRST; w < WEAPON_COUNT_EXTRA; w++) {
+		string wr = DMStats_WeaponReport(plr, w);
+		if (wr != "") {
+			if (!first)
+				json = strcat(json, ", ");
+			json = strcat(json, wr);
+			first = 0;
+		}
+	}
+	json = strcat(json, "}}");
+	return json;
+}
+
+string(void) DMStats_BuildReport {
+	string json = strcat("{\"schema_version\": 1, \"key\": \"", dmstats_key, "\", \"match_id\": \"", dmstats_match_id, "\"");
+	json = strcat(json, ", \"server\": {\"name\": \"", vm_cvar_string("hostname"), "\"");
+	json = strcat(json, ", \"ip\": \"\"}");
+	json = strcat(json, ", \"gametype\": \"", game_type_name(game_type), "\"");
+	json = strcat(json, ", \"map\": \"", mapname, "\"");
+	json = strcat(json, ", \"timelimit\": ", DMStats_F(cvar("timelimit")));
+	json = strcat(json, ", \"fraglimit\": ", DMStats_F(cvar("fraglimit")));
+	json = strcat(json, ", \"started_at\": \"", strftime(0, "%Y-%m-%dT%H:%M:%SZ", gettime(1)), "\"");
+	json = strcat(json, ", \"duration\": ", DMStats_F(time - dmstats_match_starttime));
+	json = strcat(json, ", \"send_ip\": ", (cvar("sv_dm_stats_send_ip") ? "true" : "false"));
+	json = strcat(json, ", \"players\": [");
+	entity e;
+	float first = 1;
+	CLIENT_FOR_EACH(e) {
+		if (e.classname != "player")
+			continue;
+		if (!first)
+			json = strcat(json, ", ");
+		json = strcat(json, DMStats_PlayerReport(e));
+		first = 0;
+	}
+	json = strcat(json, "], \"kill_feed\": []}");
+	return json;
+}
+
+void(void) DMStats_Send {
+	string json = DMStats_BuildReport();
+	// Pure-QC transport: always write the JSONL fallback; the watcher
+	// daemon POSTs it to the ingest API. The uri_post push is attempted
+	// only when sv_dm_stats_http is 1 (engine libcurl permitting).
+	DMStats_FallbackSave(json);
+	if (cvar("sv_dm_stats_http")) {
+		dmstats_pending_json = json;
+		float ok = uri_post(dmstats_url, dmstats_uri_id, "application/json", json);
+		if (!ok)
+			print("dmstats: uri_post failed, fallback file has it\n");
+		else
+			print("dmstats: report queued via http (", ftos(strlen(json)), " bytes)\n");
+	} else {
+		print("dmstats: report saved to fallback (", ftos(strlen(json)), " bytes)\n");
+	}
+}
+
+void(void) DMStats_MatchEnd {
+	if (!cvar("sv_dm_stats"))
+		return;
+	dmstats_key = vm_cvar_string("sv_dm_stats_key");
+	dmstats_match_id = strcat("m", ftos(floor(time * 1000)), "-", ftos(floor(random() * 1000000)));
+	if (team_teams == 1)
+		return; // not a DM variant; out of scope per design
+	DMStats_Send();
+}
+
+void(void) DMStats_NewMatch {
+	dmstats_match_id = strcat("m", ftos(floor(time * 1000)), "-", ftos(floor(random() * 1000000)));
+	print("dmstats: new match id=", dmstats_match_id, " key=", dmstats_key, " enabled=", ftos(dmstats_enabled), "\n");
+	dmstats_match_starttime = time; dmstats_start_wall = gettime(1);
+	entity e;
+	CLIENT_FOR_EACH_REAL(e) {
+		if (e.classname != "player")
+			continue;
+		e.dm_damage_dealt = 0;
+		e.dm_damage_received = 0;
+		float w;
+		for (w = WEAPON_FIRST; w < WEAPON_COUNT_EXTRA; w++) {
+			e.(dm_wep_kills[w]) = 0;
+			e.(dm_wep_deaths[w]) = 0;
+			e.(dm_wep_damage[w]) = 0;
+		}
+	}
+}
+
+void(void) DMStats_Init {
+	dmstats_enabled = cvar("sv_dm_stats");
+	dmstats_url = vm_cvar_string("sv_dm_stats_url");
+	dmstats_key = vm_cvar_string("sv_dm_stats_key");
+	dmstats_fallback_file = vm_cvar_string("sv_dm_stats_fallback_file");
+	if (dmstats_fallback_file == "")
+		dmstats_fallback_file = "dm_stats_pending.jsonl";
+	if (!dmstats_enabled)
+		return;
+	dmstats_uri_id = uri_register_handler(DMStats_URI_Callback);
+	dmstats_death_handle_next = plugin_player_death_handle;
+	plugin_player_death_handle = DMStats_DeathHandle;
+	dmstats_damage_handle_next = plugin_chain_player_damage_handle;
+	plugin_chain_player_damage_handle = DMStats_DamageHandle;
+	dmstats_score_give_frag_mod_next = plugin_chain_score_give_frag_mod;
+	plugin_chain_score_give_frag_mod = DMStats_FragMod;
+}

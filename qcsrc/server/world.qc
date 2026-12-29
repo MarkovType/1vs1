@@ -339,6 +339,8 @@ void(void) world_init {
 	cvar_set("nextmap", "");
 	campaign_postinit();
 	ban_init();
+	DMStats_Init();
+	DMStats_NewMatch();
 	map_info_enumerate();
 	RM_ELSE({
 		map_info_filter_game_type(rm_game_type_vote_map_info_mask(), map_info_required_flags(), map_info_forbidden_flags(), 1);
