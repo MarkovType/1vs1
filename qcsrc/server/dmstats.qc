@@ -1,10 +1,14 @@
 // Rexuiz DM stats: per-client match accumulators, JSON match report at
-// intermission, HTTP push via uri_post with a JSON-lines fallback file.
-// Auth: the report body is HMAC-SHA256-signed with the server key; the key
-// itself is never sent. See DESIGN.md section 3 for the report schema.
+// intermission, HTTP push signed with the server's d0_blind_id key
+// (crypto_uri_postbuf #513 + keyid) plus a JSON-lines fallback file.
+// The private key never leaves the server. See DESIGN.md section 3.
 
 // digest_hex = #639 (DP_QC_DIGEST_SHA256): digest_hex("SHA256", data)
 string(string digest, string data, ...) digest_hex = #639;
+// crypto_uri_postbuf = #513 (DP_QC_URI_POST): 6-arg form signs with keyid
+// and sends X-D0-Blind-ID-Detached-Signature header. arg4 = raw postdata
+// string, arg6 = key slot id (key_N.d0pk/key_N.d0si in basedir).
+float(string url, float id, string content_type, string data, float buf, float keyid) crypto_uri_postbuf = #513;
 
 .float dm_damage_dealt;
 .float dm_damage_received;
@@ -150,7 +154,7 @@ string(entity plr) DMStats_PlayerReport {
 }
 
 string(void) DMStats_BuildReport {
-	// Note: no "key" field — auth is via X-Signature HMAC of the raw body.
+	// Note: no "key" field — auth is via X-D0-Blind-ID-Detached-Signature.
 	string json = strcat("{\"schema_version\": 1, \"match_id\": \"", dmstats_match_id, "\"");
 	json = strcat(json, ", \"server\": {\"name\": \"", vm_cvar_string("hostname"), "\"");
 	json = strcat(json, ", \"ip\": \"\"}");
@@ -204,14 +208,16 @@ void(void) DMStats_Send {
 	dmstats_pending_json = json;
 	dmstats_pending_sig = DMStats_HMAC(dmstats_key, json);
 	if (cvar("sv_dm_stats_http")) {
-		// NOTE: uri_post (#513) cannot set custom headers, so the direct
-		// engine push still uses the legacy "key" field path on the ingest;
-		// the signed path is used by the watcher. Kept for compatibility.
-		float ok = uri_post(dmstats_url, dmstats_uri_id, "application/json", json);
+		// Native engine push: signed with the server's d0_blind_id key
+		// (key slot sv_dm_stats_keyid, default 0) — the private key never
+		// leaves the server; the ingest verifies the detached signature
+		// against the registered public key fingerprint.
+		float keyid = cvar("sv_dm_stats_keyid");
+		float ok = crypto_uri_postbuf(dmstats_url, dmstats_uri_id, "application/json", json, -1, keyid);
 		if (!ok)
-			print("dmstats: uri_post failed, fallback file has it\n");
+			print("dmstats: crypto_uri_postbuf failed, fallback file has it\n");
 		else
-			print("dmstats: report queued via http (", ftos(strlen(json)), " bytes)\n");
+			print("dmstats: report queued via signed http (", ftos(strlen(json)), " bytes)\n");
 	} else {
 		print("dmstats: report saved to fallback (", ftos(strlen(json)), " bytes)\n");
 	}
