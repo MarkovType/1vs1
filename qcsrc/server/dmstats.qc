@@ -138,6 +138,7 @@ string(void) DMStats_BuildReport {
 	json = strcat(json, ", \"server\": {\"name\": \"", vm_cvar_string("hostname"), "\"");
 	json = strcat(json, ", \"ip\": \"\"}");
 	json = strcat(json, ", \"gametype\": \"", game_type_name(game_type), "\"");
+	json = strcat(json, ", \"profile\": \"", vm_cvar_string("g_profile"), "\"");
 	json = strcat(json, ", \"map\": \"", mapname, "\"");
 	json = strcat(json, ", \"timelimit\": ", DMStats_F(cvar("timelimit")));
 	json = strcat(json, ", \"fraglimit\": ", DMStats_F(cvar("fraglimit")));
